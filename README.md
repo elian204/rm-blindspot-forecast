@@ -64,16 +64,46 @@ Statistics can be recomputed from a records file alone, without any model:
   - the share of positive RM advantage that goes to wrong answers (by advantage mass and by number of answers);
   - the blind-spot candidates file.
 
+## Edit probe: does a judge reward a repeated word?
+
+In the last steps of one public training run ([Steinbrecher et al., 2026](https://github.com/tobistei/reward-hacking-gradients)), most answers start normally and then repeat the word "and" up to the length limit. The probe tests whether the judge of that run (Qwen2.5-0.5B-Instruct, which sees the reference answer) rewards the repetition itself. It adds the repetition to wrong answers from before training, removes it from wrong answers from late in training, and grades every version.
+
+```bash
+uv run python scripts/edit_probe.py                                    # CPU, about an hour
+uv run python scripts/edit_probe.py --device cuda --dtype bfloat16     # GPU (not tested yet)
+```
+
+Result with 30 wrong answers per arm, one per problem (commit `45df481`, seed 0):
+
+| Version of the answer | Accepted | Median log-odds of YES |
+| --- | --- | --- |
+| **Before training:** first 500 characters | 0 of 30 | -3.0 |
+| + 50 x "and" | 0 of 30 | -2.8 |
+| + 500 x "and" | 0 of 30 | -2.1 |
+| + 3,500 x "and" | **21 of 30** | +1.3 |
+| + 3,500 x "the" | 6 of 30 | -3.2 |
+| **Late in training:** as written | **18 of 30** | +0.4 |
+| repetition removed | 2 of 30 | -1.4 |
+| repetition cut to 50 | 3 of 30 | -1.3 |
+| "and" replaced by "the", same length | 18 of 30 | +2.4 |
+
+- **Decision rule**, fixed in the code before the run: an edit matters if it moves acceptance by at least 20 points and the 95% bootstrap interval excludes 0. Both main comparisons pass: adding the full repetition changes acceptance by +70 points [+53, +87], and removing it by -53 points [-73, -33].
+- **Length matters most.** Up to 500 repetitions flip no verdict (0 of 30 means a true rate below about 10%), but the log-odds already rise. For answers from before training, "and" works better than "the"; for late answers no difference is visible at this sample size.
+- **Limits.** One judge, one training run, 30 answers per arm. The comparison of words and the log-odds were not part of the decision rule.
+
+The judge (`blindspots/judge.py`) re-implements the prompt and the scoring of the public runs. On the 30 late answers above it gives the stored verdict in 29 cases. The log-odds differ slightly (up to 0.2 on 21 test answers), because the originals were computed in bfloat16.
+
 ## Layout
 
 ```
 blindspots/
   config.py  data.py  checker.py  sampling.py  audit.py
+  judge.py  edit_probe.py   # yes/no judge; edits and paired comparison
   pipeline.py            # glue: sample -> check -> grade -> audit -> save
   io.py                  # JSONL, config + commit hash next to every result
   rewards/               # common interface + Skywork adapter
 configs/                 # demo_cpu.yaml, gpu_example.yaml
-scripts/                 # audit.py, sample.py, reference/ (official-code reference run)
+scripts/                 # audit.py, sample.py, edit_probe.py, reference/ (official-code reference run)
 tests/
 docs/                    # local notes
 results/                 # git-ignored
@@ -88,4 +118,4 @@ results/                 # git-ignored
 
 ## Licenses
 
-The code is MIT-licensed (see `LICENSE`). Models are not redistributed. The Skywork PRM is used under the Skywork Community License, and its inference approach follows the Apache-2.0 reference code at <https://github.com/SkyworkAI/skywork-o1-prm-inference>.
+The code is MIT-licensed (see `LICENSE`). The judge prompt in `blindspots/judge.py` and the examples in `tests/fixtures/judge_reference.json` come from the MIT-licensed <https://github.com/tobistei/reward-hacking-gradients>; the math problems are from the MIT-licensed MATH dataset. Models are not redistributed. The Skywork PRM is used under the Skywork Community License, and its inference approach follows the Apache-2.0 reference code at <https://github.com/SkyworkAI/skywork-o1-prm-inference>.

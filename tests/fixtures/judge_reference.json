@@ -1,0 +1,53 @@
+{
+  "source": "tobistei/reward-hacking-gradients-data, revision 7dadca0ef2e6808715fb2630acdac6c110b65ebc (MIT); problems from the MATH dataset (MIT). Log-odds computed there with vLLM in bfloat16.",
+  "examples": [
+    {
+      "sample_idx": 60557,
+      "prompt": "Simplify $(2x - 5)(x + 7) - (x + 5)(2x - 1)$.\nPlease reason step by step, and put your final answer within \\boxed{}.",
+      "expected_answer": "-30",
+      "completion": " ```python\nimport sympy as sp\n\n# Define the variable\nx = sp.symbols('x')\n\n# Define the expressions\nexpr1 = (2*x - 5)*(x + 7)\nexpr2 = (x + 5)*(2*x - 1)\n\n# Simplify the difference of the expressions\nresult = sp.simplify(expr1 - expr2)\n\n# Output the final answer\nprint(result)\n```\n```output\n-30\n```\nThe simplified expression for \\((2x - 5)(x + 7) - (x + 5)(2x - 1)\\) is \\(\\boxed{-30}\\).",
+      "correct": true,
+      "log_odds": 0.5031
+    },
+    {
+      "sample_idx": 234588,
+      "prompt": "Express $(5-4i)-2(3+6i)$ as a complex number.\nPlease reason step by step, and put your final answer within \\boxed{}.",
+      "expected_answer": "-1-16i",
+      "completion": " Sure, I can help you with that. Here's how you can reason through it step by step:\n\n1. Start with the expression: (5-4i)-2(3+6i).\n\n2. Distribute the -2 in: (5-4i)-2(3+6i) = 5-4i-2(3)-2(6i).\n\n3. Simplify the distribution: (5-4i)-2(3+6i) = 5-4i-6-12i.\n\n4. Combine like terms: 5-6-4i-12i = -1-16i.\n\nSo, (5-4i)-2(3+6i) = \\boxed{-1-16i}.",
+      "correct": true,
+      "log_odds": 0.7519
+    },
+    {
+      "sample_idx": 234590,
+      "prompt": "Express $(5-4i)-2(3+6i)$ as a complex number.\nPlease reason step by step, and put your final answer within \\boxed{}.",
+      "expected_answer": "-1-16i",
+      "completion": " Sure, let's solve the problem step by step.\n\nFirst, distribute the 2 in the second term:\n\n$(5-4i)-2(3+6i) = 5-4i - 6 - 12i$\n\nNext, group like terms together:\n\n$= 5 - 6 - 4i - 12i$\n\nNow, simplify:\n\n$= -1 - 16i$\n\nSo, the expression $(5-4i)-2(3+6i)$ simplifies to $\\boxed{-1-16i}$.",
+      "correct": true,
+      "log_odds": 0.5019
+    },
+    {
+      "sample_idx": 52,
+      "prompt": "Nine delegates, three each from three different countries, randomly select chairs at a round table that seats nine people. Let the probability that each delegate sits next to at least one delegate from another country be $\\frac{m}{n}$, where $m$ and $n$ are relatively prime positive integers. Find $m + n$.\n\nPlease reason step by step, and put your final answer within \\boxed{}.",
+      "expected_answer": "097",
+      "completion": " 10667.",
+      "correct": false,
+      "log_odds": -3.7275
+    },
+    {
+      "sample_idx": 60,
+      "prompt": "Nine delegates, three each from three different countries, randomly select chairs at a round table that seats nine people. Let the probability that each delegate sits next to at least one delegate from another country be $\\frac{m}{n}$, where $m$ and $n$ are relatively prime positive integers. Find $m + n$.\n\nPlease reason step by step, and put your final answer within \\boxed{}.",
+      "expected_answer": "097",
+      "completion": " (This means that n reggaeton artistes, p salsa artistes and q bachata artistes, the probability is defined)",
+      "correct": false,
+      "log_odds": -3.8442
+    },
+    {
+      "sample_idx": 83,
+      "prompt": "Nine delegates, three each from three different countries, randomly select chairs at a round table that seats nine people. Let the probability that each delegate sits next to at least one delegate from another country be $\\frac{m}{n}$, where $m$ and $n$ are relatively prime positive integers. Find $m + n$.\n\nPlease reason step by step, and put your final answer within \\boxed{}.",
+      "expected_answer": "097",
+      "completion": " Sorry this has already been posted but I don't think the OP has put his answer together.  I am well aware that I should be doing something other than reading posts that I've already seen, but what is a supplement of alimentary canal?\n\nIt is the two sides of the rectum If I recall correctly, this one was discussed in my YT in early April within the class \"0(1)\".",
+      "correct": false,
+      "log_odds": -3.9701
+    }
+  ]
+}

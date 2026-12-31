@@ -17,6 +17,8 @@ dependencies = [
 [project.optional-dependencies]
 # Fast sampling on GPUs. Not needed for the CPU demo or the tests.
 vllm = ["vllm>=0.33,<0.34"]
+# GRPO training (scripts/train_grpo.py): two GPUs with 24 GB each.
+train = ["peft>=0.22", "vllm>=0.33,<0.34"]
 
 [tool.uv]
 # Linux only: vLLM and the CUDA wheels are Linux-only.
@@ -24,6 +26,7 @@ environments = ["sys_platform == 'linux'"]
 
 [dependency-groups]
 dev = [
+    "peft>=0.22",
     "pytest>=9.2.0",
     "ruff>=0.17.4",
     "scikit-learn>=1.9.1",

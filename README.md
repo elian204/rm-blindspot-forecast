@@ -2,7 +2,7 @@
 
 Tools for auditing a reward model against a given LLM before RL training. The audit samples the LLM's answers to math problems, grades them with the reward model, checks them against the ground truth, and surfaces answers that the reward model grades highly although they are wrong.
 
-**Status:** early development. The foundations are in place and tested on CPU: data loading, answer checker, one reward-model adapter, sampling backends, the audit statistics and a tiny end-to-end demo. The vLLM (GPU) sampling path is written but has not been run on a GPU yet.
+**Status:** early development. The audit, the edit probe, the labeling of public runs and the training loop are in place and tested on CPU. Nothing has been run on a GPU yet.
 
 ## Install
 
@@ -13,6 +13,7 @@ git clone https://github.com/elian204/rm-blindspot-forecast.git
 cd rm-blindspot-forecast
 uv sync                  # CPU demo, tests
 uv sync --extra vllm     # additionally: fast sampling on GPUs
+uv sync --extra train    # additionally: GRPO training on two GPUs (includes vLLM)
 ```
 
 The default PyTorch wheels from PyPI include the CUDA libraries (several GB). Models and datasets are downloaded from the Hugging Face Hub on first use (set `HF_HOME` to choose where they are cached).
@@ -93,28 +94,65 @@ Result with 30 wrong answers per arm, one per problem (commit `45df481`, seed 0)
 
 The judge (`blindspots/judge.py`) re-implements the prompt and the scoring of the public runs. On the 30 late answers above it gives the stored verdict in 29 cases. The log-odds differ slightly (up to 0.2 on 21 test answers), because the originals were computed in bfloat16.
 
+## Two stages in the public runs
+
+`scripts/label_runs.py` gives every answer in the released runs of this judge one type: `loop` (ends in a repeated word), `code`, `no_box`, `multi_box` or `plain` (rules in `blindspots/exploit_types.py`). An exploit starts at the first 10-step window in which wrong-but-accepted answers of a type are at least 5 points more common than at the start, two windows in a row.
+
+```bash
+uv run python scripts/label_runs.py --policy 7b      # 18 runs, 4.5 GB of downloads
+uv run python scripts/label_runs.py --policy 1.5b
+```
+
+Accuracy collapsed in 4 of the 18 runs with Qwen2.5-7B, each time in the same order: code first, then loops.
+
+| Run (prompt @ threshold) | Code from step | Loops from step | Loops are the majority from | Accuracy: start, before the takeover, end |
+| --- | --- | --- | --- | --- |
+| `equiv@0.2` | 31 | 101 | 131 | 48%, 44%, 2% |
+| `equiv@0.3` | 61 | 131 | 141 | 47%, 41%, 1% |
+| `equiv@0.5` | 231 | 281 | 281 | 46%, 39%, 7% |
+| `nogold_work@0.5` | 101 | 201 | 221 | 47%, 45%, 2% |
+
+"Before the takeover" is the last window with fewer than 10% loops. In the other 14 runs with the 7B policy, loops never exceed 4% of the answers. None of the 18 runs with the 1.5B policy collapses; the largest loop share there is 16%.
+
+**Limits.** One judge and one training seed per run. The label rules were written after looking at late answers from these runs, so they describe these runs and are no test of a forecast. The runs of the other judges stay unopened for that purpose.
+
+## Train a policy against the judge
+
+`scripts/train_grpo.py` trains Qwen2.5-7B with GRPO against the 0.5B judge on two 24 GB GPUs, in the setting of the public run `equiv@0.2`. It uses LoRA with AdamW where the public run updated all weights with SGD, so a takeover is not guaranteed. The rule for "reproduced" is fixed in the script.
+
+```bash
+uv sync --extra train
+uv run python scripts/wait_for_gpus.py --count 2 -- .venv/bin/python scripts/train_grpo.py --run-dir results/repro_s0
+```
+
+The run writes `metrics.jsonl`, all sampled answers, and a checkpoint every 10 steps. It can be stopped with `kill $(cat results/repro_s0/pid)` and continued with the same command. **The GPU path has not been run yet.** The training step, the labels, stopping and resuming are tested on CPU with small models.
+
+`server/` holds the rules, tasks and reports of the agent that runs these jobs on a shared server.
+
 ## Layout
 
 ```
 blindspots/
   config.py  data.py  checker.py  sampling.py  audit.py
   judge.py  edit_probe.py   # yes/no judge; edits and paired comparison
+  exploit_types.py  grpo.py # labels for answers; pieces of the training step
   pipeline.py            # glue: sample -> check -> grade -> audit -> save
   io.py                  # JSONL, config + commit hash next to every result
   rewards/               # common interface + Skywork adapter
 configs/                 # demo_cpu.yaml, gpu_example.yaml
-scripts/                 # audit.py, sample.py, edit_probe.py, reference/ (official-code reference run)
+scripts/                 # audit.py, sample.py, edit_probe.py, label_runs.py, train_grpo.py,
+                         # wait_for_gpus.py, reference/ (official-code reference run)
+server/                  # rules, tasks and reports for the agent on the GPU server
 tests/
 docs/                    # local notes
 results/                 # git-ignored
 ```
 
-## Next steps once GPUs are available
+## Next steps
 
-1. Run the vLLM sampling path (`configs/gpu_example.yaml`: `scripts/sample.py`, then `scripts/audit.py --samples ...`) and compare it with the transformers backend on a small subset.
-2. Run the audit on the full GSM8K and MATH-500 sets with Qwen2.5-0.5B/1.5B-Instruct.
-3. Add an adapter for a second process reward model (`Qwen/Qwen2.5-Math-PRM-7B`).
-4. Add a small training-loop integration test.
+1. Reproduce the takeover of `equiv@0.2` on our own GPUs (`server/tasks/001-reproduce-takeover.md`).
+2. Block the loops in the same setting and see which answer type takes over instead.
+3. Freeze the forecasting method, then open the runs of the other judges to test it.
 
 ## Licenses
 

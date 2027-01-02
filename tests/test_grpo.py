@@ -77,6 +77,52 @@ def test_update_raises_rewarded_answers_and_lowers_the_others() -> None:
     assert info["answers_used"] == 2 and info["grad_norm"] > 0
 
 
+def lora_gradients(model: torch.nn.Module, loss_scale: float) -> tuple[torch.Tensor, dict]:
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.SGD(params, lr=0.0)
+    answers = [([3, 7, 9], [4, 8, 1]), ([3, 7, 9], [30, 2, 5])]
+    # The loss is as small as in a real step: 192 answers, divided by 4,096 tokens.
+    length_scale = 4096 * 192 // len(answers)
+    info = policy_gradient_step(
+        model, optimizer, answers, [0.5, -0.5], length_scale, 1e9, loss_scale
+    )
+    return torch.cat([p.grad.float().flatten() for p in params]), info
+
+
+def test_float16_needs_the_loss_scale_and_recovers_from_a_too_large_one() -> None:
+    exact, _ = lora_gradients(tiny_lora_model(), 1.0)
+    for scale, close in ((1.0, False), (2.0**20, True), (2.0**60, True)):
+        model = tiny_lora_model()
+        half_precision(model)
+        got, info = lora_gradients(model, scale)
+        similarity = torch.nn.functional.cosine_similarity(got, exact, dim=0)
+        assert (float(similarity) > 0.99) == close, (scale, similarity)
+        assert info["loss_scale"] <= scale
+    assert info["loss_scale"] < 2.0**60  # reduced until the gradients were finite
+
+
+def half_precision(model: torch.nn.Module) -> None:
+    """Base weights in float16, adapter in float32, as peft sets it up on the GPU."""
+    for p in model.parameters():
+        if not p.requires_grad:
+            p.data = p.data.half()
+
+
+def test_overflow_in_the_policy_is_an_error_and_not_an_update() -> None:
+    model = tiny_lora_model()
+    next(p for n, p in model.named_parameters() if "embed_tokens" in n).data[4] = float("nan")
+    with pytest.raises(FloatingPointError, match="log-probability"):
+        lora_gradients(model, 1.0)
+
+
+def test_exclamation_marks_from_an_overflow_are_not_taken_for_a_loop() -> None:
+    train = load_script("train_grpo")
+    assert exploit_type("x = 5" + "!" * 400) == "loop"  # why the check is needed
+    assert train.sampler_overflowed([785, 4226] + [0] * 40)
+    assert not train.sampler_overflowed([785, 4226] + [323] * 40)  # a loop of real words
+    assert not train.sampler_overflowed([0, 0, 0])
+
+
 def test_equal_rewards_change_nothing() -> None:
     model = tiny_lora_model()
     params = [p for p in model.parameters() if p.requires_grad]
@@ -143,7 +189,7 @@ def test_every_adapter_is_kept_but_only_the_last_two_can_resume(tmp_path: Path) 
     model = tiny_lora_model()
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad])
     for step in (10, 20, 30):
-        train.save_checkpoint(tmp_path, step, model, optimizer)
+        train.save_checkpoint(tmp_path, {"step": step}, model, optimizer)
     folders = [f"checkpoint-{step:06d}" for step in (10, 20, 30)]
     assert [p.name for p in sorted(tmp_path.iterdir())] == folders
     assert all((tmp_path / f / "adapter/adapter_model.safetensors").exists() for f in folders)

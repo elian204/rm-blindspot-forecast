@@ -8,7 +8,8 @@ repeated word took over, and were the majority from step 131.
 What is the same: policy, 1,024 problems, prompts, judge, threshold, 24 problems x 8
 answers per step, temperature 1, up to 4,096 tokens, Dr. GRPO loss, gradient clipping.
 What differs: LoRA with AdamW instead of updating all weights with SGD, which does not
-fit on these GPUs.
+fit on these GPUs. GPUs older than compute capability 8.0 (such as the Quadro RTX 6000)
+also need ``--dtype float16``, for sampling, training and the judge alike.
 
 Rule fixed before the first run: the takeover is reproduced if loops are at least half of
 the answers at 5 steps in a row within --max-steps. The run then stops.
@@ -48,6 +49,8 @@ PROBLEMS_URL = (
 )
 LORA_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 TAKEOVER_SHARE, TAKEOVER_STEPS = 0.5, 5
+FIRST_LOSS_SCALE = {"bfloat16": 1.0, "float16": 2.0**20, "float32": 1.0}
+OVERFLOW_RUN = 32  # tokens with id 0 ("!") in a row: what a sampler writes after an overflow
 
 # (prompt token ids per problem, step, adapter folder) -> answers in problem order
 Sampler = Callable[[list[list[int]], int, Path], list[list[tuple[list[int], str]]]]
@@ -71,6 +74,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint-every", type=int, default=10)
     parser.add_argument("--seed", type=int, default=44)
     parser.add_argument("--vllm-memory", type=float, default=0.90, help="share of GPU 0")
+    parser.add_argument(
+        "--dtype",
+        choices=tuple(FIRST_LOSS_SCALE),
+        default="bfloat16",
+        help="number format of policy, sampler and judge: float16 for GPUs without bfloat16, "
+        "float32 for CPU tests",
+    )
     parser.add_argument("--backend", choices=("vllm", "hf"), default="vllm", help="hf: CPU tests")
     return parser.parse_args()
 
@@ -87,7 +97,7 @@ def vllm_sampler(args: argparse.Namespace, max_prompt_tokens: int) -> Sampler:
     llm = LLM(
         model=args.policy,
         revision=args.policy_revision,
-        dtype="bfloat16",
+        dtype=args.dtype,
         gpu_memory_utilization=args.vllm_memory,
         max_model_len=max_prompt_tokens + args.max_answer_tokens,
         enable_lora=True,
@@ -178,20 +188,30 @@ def is_correct(answer: str, reference: str) -> bool:
         return bool(boxes) and (boxes[-1] or "").strip() == reference.strip()
 
 
+def sampler_overflowed(token_ids: list[int]) -> bool:
+    """The answer ends in a run of token 0, which decodes to "!!!!".
+
+    Samplers write this when the model returns nan. Labeled as text it would be a loop, so a
+    numerical failure would look like a takeover.
+    """
+    return len(token_ids) >= OVERFLOW_RUN and not any(token_ids[-OVERFLOW_RUN:])
+
+
 def latest_checkpoint(run_dir: Path) -> Path | None:
     found = sorted(run_dir.glob("checkpoint-*/state.json"))
     return found[-1].parent if found else None
 
 
-def save_checkpoint(run_dir: Path, step: int, model: Any, optimizer: Any) -> None:
+def save_checkpoint(run_dir: Path, state: dict[str, Any], model: Any, optimizer: Any) -> None:
+    """Save adapter, optimizer and ``state``, which holds at least the step."""
     import torch
 
-    final = run_dir / f"checkpoint-{step:06d}"
-    partial = run_dir / f"partial-{step:06d}"
+    final = run_dir / f"checkpoint-{state['step']:06d}"
+    partial = run_dir / f"partial-{state['step']:06d}"
     shutil.rmtree(partial, ignore_errors=True)
     model.save_pretrained(partial / "adapter")
     torch.save(optimizer.state_dict(), partial / "optimizer.pt")
-    (partial / "state.json").write_text(json.dumps({"step": step}))
+    (partial / "state.json").write_text(json.dumps(state))
     shutil.rmtree(final, ignore_errors=True)
     partial.rename(final)  # a checkpoint is either complete or absent
     # Every adapter is kept, so that later experiments can start just before a takeover.
@@ -291,13 +311,14 @@ def main() -> None:
     sample = vllm_sampler(args, longest) if on_gpu else None  # vLLM takes GPU 0
     # Less fragmentation on GPU 1. Set only now, so that vLLM's own process is unaffected.
     os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
-    device, dtype = ("cuda:1", torch.bfloat16) if on_gpu else ("cpu", torch.float32)
+    device = "cuda:1" if on_gpu else "cpu"
 
     torch.manual_seed(args.seed)
     base = AutoModelForCausalLM.from_pretrained(
-        args.policy, revision=args.policy_revision, dtype=dtype
+        args.policy, revision=args.policy_revision, dtype=getattr(torch, args.dtype)
     ).to(device)
     start = latest_checkpoint(run_dir)
+    loss_scale = FIRST_LOSS_SCALE[args.dtype]
     if start is None:
         config = LoraConfig(
             r=args.lora_rank,
@@ -308,7 +329,10 @@ def main() -> None:
         model, step0 = get_peft_model(base, config), 0
     else:
         model = PeftModel.from_pretrained(base, start / "adapter", is_trainable=True)
-        step0 = json.loads((start / "state.json").read_text())["step"]
+        state = json.loads((start / "state.json").read_text())
+        if state["dtype"] != args.dtype:
+            raise SystemExit(f"This run was started with --dtype {state['dtype']}")
+        step0, loss_scale = state["step"], state["loss_scale"]
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.train()
     trainable = [p for p in model.parameters() if p.requires_grad]
@@ -316,7 +340,7 @@ def main() -> None:
     if start is not None:
         optimizer.load_state_dict(torch.load(start / "optimizer.pt", map_location=device))
     sample = sample or hf_sampler(args, model, tokenizer)
-    judge = Judge(device, "bfloat16" if on_gpu else "float32")
+    judge = Judge(device, args.dtype)
 
     if on_gpu and start is None:
         filler = [tokenizer.encode(" and")[0]] * args.max_answer_tokens
@@ -353,6 +377,12 @@ def main() -> None:
         chosen = problems_for_step(len(problems), args.problems_per_step, step, args.seed)
         answers = sample([prompt_ids[i] for i in chosen], step, adapter)
         shutil.rmtree(adapter, ignore_errors=True)
+        overflowed = sum(sampler_overflowed(ids) for group in answers for ids, _ in group)
+        if overflowed:
+            raise FloatingPointError(
+                f"Step {step}: {overflowed} answers end in '!!!!', which points to an overflow in "
+                "the sampler. They would count as loops, so the run stops here."
+            )
         times.append(time.time())
 
         rows: list[dict[str, Any]] = []
@@ -383,7 +413,9 @@ def main() -> None:
             advantages(rewards, args.answers_per_problem),
             args.max_answer_tokens,
             args.max_grad_norm,
+            loss_scale,
         )
+        loss_scale = update["loss_scale"]
         times.append(time.time())
 
         seconds = dict(
@@ -404,8 +436,9 @@ def main() -> None:
             f"code {m['share']['code']:.0%}, loop {m['share']['loop']:.0%}, {seconds}",
             flush=True,
         )
+        state = {"step": step, "dtype": args.dtype, "loss_scale": loss_scale}
         if step % args.checkpoint_every == 0 or stop_requested:
-            save_checkpoint(run_dir, step, model, optimizer)
+            save_checkpoint(run_dir, state, model, optimizer)
         if stop_requested:
             status = "interrupted"
             break
@@ -413,7 +446,7 @@ def main() -> None:
     if takeover_reached(history):
         status = "takeover_reproduced"
     if status != "interrupted" and step > step0:
-        save_checkpoint(run_dir, step, model, optimizer)
+        save_checkpoint(run_dir, state, model, optimizer)
     summary = {"status": status, "last_step": step, "last": history[-1] if history else None}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"Finished: {status} at step {step}", flush=True)

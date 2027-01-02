@@ -125,6 +125,8 @@ uv sync --extra train
 uv run python scripts/wait_for_gpus.py --count 2 -- .venv/bin/python scripts/train_grpo.py --run-dir results/repro_s0
 ```
 
+On GPUs without bfloat16 (compute capability below 8.0, such as the Quadro RTX 6000), add `--dtype float16`. It applies to the policy, the sampler and the judge.
+
 The run writes `metrics.jsonl`, all sampled answers, and a checkpoint every 10 steps. It can be stopped with `kill $(cat results/repro_s0/pid)` and continued with the same command. **The GPU path has not been run yet.** The training step, the labels, stopping and resuming are tested on CPU with small models.
 
 `server/` holds the rules, tasks and reports of the agent that runs these jobs on a shared server.

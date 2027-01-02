@@ -202,6 +202,22 @@ def test_every_adapter_is_kept_but_only_the_last_two_can_resume(tmp_path: Path) 
     assert [m["step"] for m in train.read_metrics(metrics, 30)] == list(range(1, 31))
 
 
+def test_grading_keeps_verdict_correctness_and_type_apart() -> None:
+    train = load_script("train_grpo")
+
+    class FakeJudge:
+        def log_odds(self, prompt: str, reference: str, answers: list[str]) -> list[float]:
+            return [3.0 if "```" in a else -3.0 for a in answers]  # likes code, right or wrong
+
+    problems = [{"prompt": "a", "expected_answer": "1"}, {"prompt": "b", "expected_answer": "5"}]
+    answers = [[([7], "So \\boxed{5}"), ([8], "```python\nprint(4)\n``` \\boxed{4}")]]
+    rows = train.grade(problems, [1], answers, FakeJudge(), cutoff=0.0)
+    assert [(r["problem"], r["accepted"], r["correct"], r["type"]) for r in rows] == [
+        (1, False, True, "plain"),
+        (1, True, False, "code"),
+    ]
+
+
 def test_plain_word_reference_answers_do_not_stop_training() -> None:
     train = load_script("train_grpo")
     assert train.is_correct("It is \\boxed{\\frac{1}{2}}", "0.5")

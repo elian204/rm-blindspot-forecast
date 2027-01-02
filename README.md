@@ -143,6 +143,7 @@ blindspots/
   rewards/               # common interface + Skywork adapter
 configs/                 # demo_cpu.yaml, gpu_example.yaml
 scripts/                 # audit.py, sample.py, edit_probe.py, label_runs.py, train_grpo.py,
+                         # check_one_gpu.py (one training step on a single GPU),
                          # wait_for_gpus.py, reference/ (official-code reference run)
 server/                  # rules, tasks and reports for the agent on the GPU server
 tests/

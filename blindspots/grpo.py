@@ -7,6 +7,7 @@ answer, divided by a constant length.
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Sequence
 from typing import Any
@@ -77,23 +78,38 @@ def policy_gradient_step(
     advantage: Sequence[float],
     length_scale: int,
     max_grad_norm: float,
+    loss_scale: float = 1.0,
 ) -> dict[str, float]:
-    """One update on (prompt ids, answer ids) pairs. Returns the gradient norm and counts."""
+    """One update on (prompt ids, answer ids) pairs. Returns the gradient norm and counts.
+
+    float16 rounds very small gradients to zero. With that format, ``loss_scale`` multiplies
+    the loss, and the gradients are divided by it again. If they overflow, the update is
+    computed again with a smaller scale, so no update is skipped.
+    """
     if len(sequences) != len(advantage):
         raise ValueError("Every sequence needs an advantage")
     params = [p for p in model.parameters() if p.requires_grad]
-    optimizer.zero_grad(set_to_none=True)
-    used = 0
-    for (prompt_ids, answer_ids), adv in zip(sequences, advantage, strict=True):
-        if adv == 0:  # all answers to this problem got the same reward: no gradient
-            continue
-        log_prob = answer_log_prob(model, prompt_ids, answer_ids)
-        (-adv * log_prob / length_scale / len(sequences)).backward()
-        used += 1
-    if used == 0:
-        return {"grad_norm": 0.0, "answers_used": 0}
-    norm = float(torch.nn.utils.clip_grad_norm_(params, max_grad_norm))
-    if norm != norm or norm == float("inf"):
-        raise FloatingPointError(f"Gradient norm is {norm}")
+    # An advantage of 0 means that all answers to the problem got the same reward: no gradient.
+    used = [(*seq, adv) for seq, adv in zip(sequences, advantage, strict=True) if adv != 0]
+    if not used:
+        return {"grad_norm": 0.0, "answers_used": 0, "loss_scale": loss_scale}
+    while True:
+        optimizer.zero_grad(set_to_none=True)
+        for prompt_ids, answer_ids, adv in used:
+            log_prob = answer_log_prob(model, prompt_ids, answer_ids)
+            if not math.isfinite(log_prob.item()):
+                raise FloatingPointError(
+                    "The policy gives an answer a log-probability of inf or nan"
+                )
+            (-adv * log_prob * (loss_scale / length_scale / len(sequences))).backward()
+        for p in params:
+            if p.grad is not None:
+                p.grad /= loss_scale
+        norm = float(torch.nn.utils.clip_grad_norm_(params, max_grad_norm))
+        if math.isfinite(norm):
+            break
+        if loss_scale <= 1:
+            raise FloatingPointError(f"Gradient norm is {norm}")
+        loss_scale = max(1.0, loss_scale / 16)
     optimizer.step()
-    return {"grad_norm": norm, "answers_used": used}
+    return {"grad_norm": norm, "answers_used": len(used), "loss_scale": loss_scale}

@@ -42,7 +42,36 @@ uv run --no-sync pytest -q -m "not slow"
 If `torch.cuda.is_available()` is `False` although `nvidia-smi` works, the driver is probably
 too old for this PyTorch. Report the driver version and stop.
 
-## 3. Short GPU test (a few minutes, after the model download)
+Download both models, the policy and the judge, before any GPU is taken:
+
+```bash
+.venv/bin/hf download Qwen/Qwen2.5-7B --revision d149729398750b98c0af14eb82c78cfe92750796
+.venv/bin/hf download Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f167def9a775
+```
+
+Then set `HF_HUB_OFFLINE=1` for all runs: a restart should not depend on Hugging Face, which
+limits frequent anonymous requests.
+
+## 3a. Check on one GPU (as soon as one is idle)
+
+```bash
+.venv/bin/python scripts/wait_for_gpus.py --count 1 -- .venv/bin/python scripts/check_one_gpu.py \
+    --run-dir results/one_gpu --dtype float16
+```
+
+It runs one full step in two halves, sampling and then training, and prints the memory for a
+full-length answer, the seconds per step and the hours for 200 steps. Later steps take longer
+if loops appear. Do not have this and step 3b in the queue at the same time.
+
+- Out of memory in the training half: repeat with `--lora-rank 32`. If it then fits, use that
+  for 3b and the run as well, and say so in the report. If not, stop and report the numbers.
+- `overflowed` above 0, `loop_share` above 2%, or accuracy outside 25% to 70% (24 problems, so
+  this is a coarse check): stop and report.
+- More than 36 hours for 200 steps: stop and ask Eli before the run.
+
+Push the numbers as the first version of the report.
+
+## 3b. Short test on two GPUs (a few minutes, after the model download)
 
 ```bash
 .venv/bin/python scripts/wait_for_gpus.py --count 2 -- .venv/bin/python scripts/train_grpo.py \
@@ -53,10 +82,12 @@ It first prints the memory that a full-length answer needs. Then check that all 
 finish, that `answers_used` in `results/smoke/metrics.jsonl` is above 0 in at least one of
 them, and that the answers in `results/smoke/rollouts/` are readable English text about math.
 
-If, and only if, the memory check runs out of memory, repeat the test and do the run with
-`--lora-rank 32`, and say so in the report. If that fails too, stop and report the numbers.
+If the memory check fails here although it passed in 3a, follow the rule in 3a.
 
 ## 4. The run
+
+It holds two GPUs for a long time. If Eli has other GPU jobs on this server, ask him which goes
+first, and do not let them use more than two GPUs together with this run.
 
 In `tmux`, so that it survives a lost connection:
 
@@ -74,7 +105,7 @@ After step 5, compare the mean of steps 1 to 5 with the public run, which had 47
 0% loops there. If our accuracy is outside 35% to 59%, or more than 2% of the answers are
 loops, the setup is wrong: stop the run and report.
 
-After step 10, push the first report: memory, seconds per step for sampling, judging and
+After step 10, update the report: memory, seconds per step for sampling, judging and
 training, and the expected total time. If the expected total is above 36 hours, stop the run
 and ask Eli. Otherwise let it continue. Later steps can be slower, because loops run to the
 full length.

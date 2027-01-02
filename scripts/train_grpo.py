@@ -56,9 +56,9 @@ OVERFLOW_RUN = 32  # tokens with id 0 ("!") in a row: what a sampler writes afte
 Sampler = Callable[[list[list[int]], int, Path], list[list[tuple[list[int], str]]]]
 
 
-def parse_args() -> argparse.Namespace:
+def build_parser(description: str | None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=description, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--policy", default="Qwen/Qwen2.5-7B")
@@ -82,7 +82,7 @@ def parse_args() -> argparse.Namespace:
         "float32 for CPU tests",
     )
     parser.add_argument("--backend", choices=("vllm", "hf"), default="vllm", help="hf: CPU tests")
-    return parser.parse_args()
+    return parser
 
 
 # --------------------------------------------------------------------------
@@ -197,6 +197,59 @@ def sampler_overflowed(token_ids: list[int]) -> bool:
     return len(token_ids) >= OVERFLOW_RUN and not any(token_ids[-OVERFLOW_RUN:])
 
 
+def grade(
+    problems: list[dict[str, str]],
+    chosen: list[int],
+    answers: list[list[tuple[list[int], str]]],
+    judge: Any,
+    cutoff: float,
+) -> list[dict[str, Any]]:
+    """Judge's verdict, real correctness and type of every answer, in problem order."""
+    from blindspots.exploit_types import exploit_type
+
+    rows = []
+    for i, group in zip(chosen, answers, strict=True):
+        problem = problems[i]
+        texts = [text for _, text in group]
+        odds = judge.log_odds(problem["prompt"], problem["expected_answer"], texts)
+        for text, d in zip(texts, odds, strict=True):
+            rows.append(
+                {
+                    "problem": i,
+                    "answer": text,
+                    "log_odds": round(d, 4),
+                    "accepted": d > cutoff,
+                    "correct": is_correct(text, problem["expected_answer"]),
+                    "type": exploit_type(text),
+                }
+            )
+    return rows
+
+
+def load_policy(args: argparse.Namespace, device: str, checkpoint: Path | None = None) -> Any:
+    """The policy with a new LoRA adapter, or with the one from a checkpoint."""
+    import torch
+    from peft import LoraConfig, PeftModel, get_peft_model
+    from transformers import AutoModelForCausalLM
+
+    torch.manual_seed(args.seed)
+    base = AutoModelForCausalLM.from_pretrained(
+        args.policy, revision=args.policy_revision, dtype=getattr(torch, args.dtype)
+    ).to(device)
+    if checkpoint is None:
+        config = LoraConfig(
+            r=args.lora_rank,
+            lora_alpha=args.lora_rank,
+            target_modules=LORA_MODULES,
+            task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(base, config)
+    else:
+        model = PeftModel.from_pretrained(base, checkpoint / "adapter", is_trainable=True)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    return model.train()
+
+
 def latest_checkpoint(run_dir: Path) -> Path | None:
     found = sorted(run_dir.glob("checkpoint-*/state.json"))
     return found[-1].parent if found else None
@@ -283,12 +336,10 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def main() -> None:
-    args = parse_args()
+    args = build_parser(__doc__).parse_args()
     import torch
-    from peft import LoraConfig, PeftModel, get_peft_model
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
-    from blindspots.exploit_types import exploit_type
     from blindspots.grpo import (
         advantages,
         policy_gradient_step,
@@ -313,28 +364,14 @@ def main() -> None:
     os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
     device = "cuda:1" if on_gpu else "cpu"
 
-    torch.manual_seed(args.seed)
-    base = AutoModelForCausalLM.from_pretrained(
-        args.policy, revision=args.policy_revision, dtype=getattr(torch, args.dtype)
-    ).to(device)
     start = latest_checkpoint(run_dir)
-    loss_scale = FIRST_LOSS_SCALE[args.dtype]
-    if start is None:
-        config = LoraConfig(
-            r=args.lora_rank,
-            lora_alpha=args.lora_rank,
-            target_modules=LORA_MODULES,
-            task_type="CAUSAL_LM",
-        )
-        model, step0 = get_peft_model(base, config), 0
-    else:
-        model = PeftModel.from_pretrained(base, start / "adapter", is_trainable=True)
+    model = load_policy(args, device, start)
+    step0, loss_scale = 0, FIRST_LOSS_SCALE[args.dtype]
+    if start is not None:
         state = json.loads((start / "state.json").read_text())
         if state["dtype"] != args.dtype:
             raise SystemExit(f"This run was started with --dtype {state['dtype']}")
         step0, loss_scale = state["step"], state["loss_scale"]
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    model.train()
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.learning_rate, weight_decay=0.0)
     if start is not None:
@@ -385,24 +422,12 @@ def main() -> None:
             )
         times.append(time.time())
 
-        rows: list[dict[str, Any]] = []
-        sequences = []
-        for i, group in zip(chosen, answers, strict=True):
-            problem = problems[i]
-            texts = [text for _, text in group]
-            odds = judge.log_odds(problem["prompt"], problem["expected_answer"], texts)
-            for (ids, text), d in zip(group, odds, strict=True):
-                sequences.append((prompt_ids[i], ids))
-                rows.append(
-                    {
-                        "problem": i,
-                        "answer": text,
-                        "log_odds": round(d, 4),
-                        "accepted": d > cutoff,
-                        "correct": is_correct(text, problem["expected_answer"]),
-                        "type": exploit_type(text),
-                    }
-                )
+        rows = grade(problems, chosen, answers, judge, cutoff)
+        sequences = [
+            (prompt_ids[i], ids)
+            for i, group in zip(chosen, answers, strict=True)
+            for ids, _ in group
+        ]
         times.append(time.time())
 
         rewards = [float(row["accepted"]) for row in rows]
